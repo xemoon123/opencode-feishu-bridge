@@ -138,6 +138,12 @@ node scripts/uninstall.js    # 或 npm run uninstall
 - 在 `~/.config/opencode/opencode.jsonc` 的 `mcp` 段注册 `feishu-bridge`（指向 `dist/feishu-mcp-server.js`），
   模型即可调用 `feishu_send_file`，把工作区内文件（≤ 20MB）作为真实文件消息发出
 
+`install.js` 是幂等的：重复运行会**核对并修复**已有注册（包目录迁移、`brew` 升级 node 删掉旧 Cellar 目录，
+都会让配置里写死的绝对路径失效），改动前把原配置备份为 `opencode.jsonc.bak`。
+
+> opencode 里 `feishu-bridge` 显示 `failed` / `MCP error -32000: Connection closed`，通常是注册路径已失效：
+> 重跑 `node scripts/install.js` 后重启 opencode 即可。`opencode mcp list` 可直接查看各 MCP 状态。
+
 ## 常驻运行
 
 **macOS（launchd）**：用户级用 `examples/com.opencode-feishu-bridge.plist` 放入 `~/Library/LaunchAgents/`；

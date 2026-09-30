@@ -1,12 +1,19 @@
 # Changelog
 
-## v1.1.1（2026-09-25）
+## v1.1.1（2026-09-30，未发布到 npm）
 
 修复与静态检查：
 
 - **修复「提问已在其它端作答时提前撤卡」失效**：`cancelDanglingAsks` 里的 `pendingProbeCache` 声明为 `const` 却被整体重新赋值，探测成功后必定抛 `TypeError: Assignment to constant variable.`，把后半段撤卡逻辑整段跳过（生产日志累计 5 万余次）。改为就地更新缓存字段，撤卡路径恢复生效
 - **`/question/{id}/reject` 的 404 不再当失败**：提问已被其它端作答或已被服务端清理时返回 404 `QuestionNotFoundError`，此时撤卡的目标状态已达成，按成功处理，不再误报 `question_reply_failed`
 - 新增 `scripts/check-const-reassign.js`（并入 `npm run typecheck`）：静态检查「模块级 const 被重新赋值」——这类跨作用域错误 `node --check` 抓不到、只在运行时炸；检查器只判定无遮蔽歧义的名字，结论可靠。配套 `scripts/test-const-reassign.js`（并入 `npm test`）
+- **修复技能/MCP 安装脚本无法自愈**：`scripts/install.js` 原先只要看到配置里已有 `feishu-bridge` 就直接跳过，
+  于是包目录迁移、或 `brew` 升级 node 删掉旧 Cellar 目录之后，注册会永远停在失效的绝对路径上——现象是
+  opencode 里 `feishu-bridge` 显示 `failed` / `MCP error -32000: Connection closed`，且重装也不会好。
+  现在会比对 `command` 并**就地修复**（保留同一 `mcp` 段里的其它服务），node 改用稳定入口而非版本化 Cellar 路径，
+  改动前备份为 `opencode.jsonc.bak`
+- 修复 `install.js` 在「配置里还没有 `mcp` 段」时生成的 JSON 非法（前一个键后缺逗号 / 空对象后多尾逗号）
+- 新增 `scripts/test-install.js`（20 项，临时 HOME 隔离，覆盖迁移修复、幂等、追加注册、新建段、缺文件五种情形）并入 `npm test`
 - npm 包页 README 同步为精简版（本版发布后生效）
 - 新增 `scripts/deploy.sh`（`npm run deploy` / `deploy:check`）：把仓库同步到本机部署目录（比对 → 复制 → 校验 dist/bin → 重启桥），把原先手工 `cp` + 重启的部署步骤固化，避免仓库与部署目录漂移
 - README 精简至约 230 行：移除维护过程性内容（发布步骤、实测记录、实现原理叙述），合并重复章节
