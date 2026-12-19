@@ -24,6 +24,7 @@ exports.restartOpenCodeServe = restartOpenCodeServe;
 const node_child_process_1 = require("node:child_process");
 const opencode_exec_1 = require("./opencode-exec");
 const config_1 = require("./config");
+const session_query_1 = require("./session-query");
 const undici_1 = require("undici");
 // 关闭 undici 默认的 headers/body 超时（默认各 300s）：
 // 长任务下 opencode serve 可能到任务收尾才回响应头，默认超时会误杀健康会话（HeadersTimeoutError→fetch failed）。
@@ -967,21 +968,12 @@ async function watchOpenCodeEvents(onEvent, signal) {
 function escapeSqlString(value) {
     return value.replace(/'/g, "''");
 }
-async function listOpenCodeSessionsFromDb(maxCount = 20) {
-    const safeCount = Number.isFinite(maxCount) ? Math.max(1, Math.floor(maxCount)) : 20;
-    const query = [
-        "select",
-        "id,",
-        "title,",
-        "project_id as projectId,",
-        "directory,",
-        "time_created as created,",
-        "time_updated as updated",
-        "from session",
-        "where time_archived is null and parent_id is null",
-        "order by time_updated desc",
-        `limit ${String(safeCount)}`
-    ].join(" ");
+/**
+ * 列出会话。directory 传入时只返回该工作目录下的会话（用于 /m 菜单与 /sessions 按 workdir 过滤）；
+ * 不传则保持旧的全局行为（如汇总历史工作目录候选）。
+ */
+async function listOpenCodeSessionsFromDb(maxCount = 20, directory) {
+    const query = session_query_1.buildListSessionsQuery(maxCount, directory);
     const { stdout, stderr, code, signal, timedOut } = await runCommand(["db", query, "--format", "json"], 15000);
     if (code !== 0) {
         const stderrText = stderr.trim();

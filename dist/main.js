@@ -429,10 +429,17 @@ function parseTextContent(content) {
 function escapeRegExp(text) {
     return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
-async function listRecentSessionsText(includeResumeHint) {
-    const sessions = await (0, opencode_1.listOpenCodeSessionsFromDb)(30);
+/**
+ * 会话列表文本。directory 非空时只列该工作目录下的会话，保证这里展示的编号与
+ * /session <编号> 的解析（同样按工作目录过滤）一致。
+ */
+async function listRecentSessionsText(includeResumeHint, directory) {
+    const scopedDir = typeof directory === "string" ? directory.trim() : "";
+    const sessions = await (0, opencode_1.listOpenCodeSessionsFromDb)(30, scopedDir);
     if (sessions.length === 0) {
-        return "当前没有可用的 OpenCode session。";
+        return scopedDir
+            ? `当前工作目录（${scopedDir}）下没有可用的 OpenCode session。`
+            : "当前没有可用的 OpenCode session。";
     }
     const lines = sessions.map((session, index) => {
         const title = session.title?.trim() ? session.title.trim() : "(无标题)";
@@ -440,7 +447,8 @@ async function listRecentSessionsText(includeResumeHint) {
         return `${String(index + 1)}. ${session.id} | ${title} | ${updatedAt}`;
     });
     const footer = includeResumeHint ? "\n\n使用方式：/session <编号|session_id>" : "";
-    return `可用 session（最近 ${String(sessions.length)} 条）：\n${lines.join("\n")}${footer}`;
+    const scopeTitle = scopedDir ? `当前工作目录（${scopedDir}）可用 session` : "可用 session";
+    return `${scopeTitle}（最近 ${String(sessions.length)} 条）：\n${lines.join("\n")}${footer}`;
 }
 function isSessionsCommand(text) {
     const sessionsPattern = new RegExp(`^${escapeRegExp(SESSIONS_COMMAND)}(?:\\s+(.+))?$`);
@@ -660,7 +668,7 @@ function buildHelpGuide() {
         "/restart —— 重启飞书桥服务（自动恢复，约几秒）",
         "/session —— 查看当前 attach 的会话（id + 标题；用 /status 可拿到终端 attach 命令）",
         "/session <编号|session_id> —— 切换/恢复到指定会话",
-        "/sessions —— 查看会话列表（不切换）",
+        "/sessions —— 查看当前工作目录下的会话列表（不切换）",
         "/model —— 查看当前会话模型（最近实际使用 / 已选择）",
         "/model <编号|provider/model> —— 切换模型（下一条消息生效）",
         "/models —— 列出全部可用模型（👈 标注当前）",
@@ -716,11 +724,11 @@ function menuEntryByNumber(openId, chatId, text) {
     }
     return entries[index];
 }
-/** 模型列表缓存：/m 菜单频繁打开时避免每次都执行 `opencode models` */
+/** 模型列表缓存：/m 菜单频繁打开时避免每次都执行 opencode models */
 const MENU_MODEL_CACHE_TTL_MS = 5 * 60 * 1000;
 let menuModelCache = { at: 0, models: [] };
-async function getMenuModelsCached() {
-    if (menuModelCache.models.length > 0 && Date.now() - menuModelCache.at < MENU_MODEL_CACHE_TTL_MS) {
+async function getMenuModelsCached(maxAgeMs = MENU_MODEL_CACHE_TTL_MS) {
+    if (menuModelCache.models.length > 0 && Date.now() - menuModelCache.at < maxAgeMs) {
         return menuModelCache.models;
     }
     const models = await (0, opencode_1.listOpenCodeModels)();
@@ -728,61 +736,74 @@ async function getMenuModelsCached() {
     return models;
 }
 /**
+ * 汇总 /m 菜单渲染所需的上下文：当前 attach 会话、当前工作目录、模型，以及三个下拉的候选。
+ * options.preferCachedModels：卡片回选刷新时优先用模型缓存（回调需在 3 秒内响应，避免冷查 opencode models 超时）。
+ */
+async function buildMenuContext(openId, options) {
+    const sessionId = sessionByUser.get(openId) ?? null;
+    const workdir = getCurrentWorkdir(openId);
+    const model = modelByUser.get(openId) ?? config_1.config.opencodeModel ?? null;
+    // 会话下拉只列「当前工作目录」下的会话（过滤掉其它项目的历史会话）；
+    // 工作目录下拉仍参考全局最近会话，保留跨目录切换能力。
+    let sessions = [];
+    let recentSessions = [];
+    let sessionTitle = null;
+    try {
+        sessions = await (0, opencode_1.listOpenCodeSessionsFromDb)(20, workdir);
+    }
+    catch (error) {
+        console.warn("[menu]: list_sessions_failed open_id=" + openId, error);
+    }
+    try {
+        recentSessions = await (0, opencode_1.listOpenCodeSessionsFromDb)(20);
+    }
+    catch (error) {
+        console.warn("[menu]: list_recent_sessions_failed open_id=" + openId, error);
+    }
+    if (sessionId) {
+        const current = sessions.find((session) => session.id === sessionId);
+        if (current && current.title && current.title.trim()) {
+            sessionTitle = current.title.trim();
+        }
+        else {
+            try {
+                const meta = await (0, opencode_1.getOpenCodeSessionByIdFromDb)(sessionId);
+                if (meta && meta.title && meta.title.trim()) {
+                    sessionTitle = meta.title.trim();
+                }
+            }
+            catch (error) {
+                // 标题缺失不影响菜单展示
+            }
+        }
+    }
+    const workdirs = collectWorkdirCandidates(openId, recentSessions.length > 0 ? recentSessions : sessions, workdir);
+    let models = [];
+    try {
+        const maxAge = options && options.preferCachedModels ? Number.POSITIVE_INFINITY : MENU_MODEL_CACHE_TTL_MS;
+        models = await getMenuModelsCached(maxAge);
+    }
+    catch (error) {
+        console.warn("[menu]: list_models_failed open_id=" + openId, error);
+    }
+    return { sessionId, sessionTitle, sessions, workdir, workdirs, model, models };
+}
+/** 用菜单上下文渲染卡片 JSON 2.0（下拉选择 + 操作按钮） */
+function renderMenuSelectCard(ctx) {
+    return (0, interaction_1.buildMenuSelectCard)(Object.assign({}, ctx, { entries: interaction_1.MENU_ENTRIES }));
+}
+/**
  * 发送 /m 菜单到指定会话。优先下发卡片 JSON 2.0（会话 / 工作目录 / 模型 三个下拉选择，
  * 参考 dsh-im 的菜单卡片）；若应用/客户端不接受 2.0 卡片则自动回退到 1.0 按钮卡片。
  */
 async function sendMenuCard(chatId, senderOpenId) {
     try {
-        const sessionId = sessionByUser.get(senderOpenId) ?? null;
-        const workdir = getCurrentWorkdir(senderOpenId);
-        const model = modelByUser.get(senderOpenId) ?? config_1.config.opencodeModel ?? null;
-        let sessions = [];
-        let sessionTitle = null;
-        try {
-            sessions = await (0, opencode_1.listOpenCodeSessionsFromDb)(20);
-        }
-        catch (error) {
-            console.warn(`[menu]: list_sessions_failed open_id=${senderOpenId}`, error);
-        }
-        if (sessionId) {
-            const current = sessions.find((session) => session.id === sessionId);
-            if (current && current.title && current.title.trim()) {
-                sessionTitle = current.title.trim();
-            }
-            else {
-                try {
-                    const meta = await (0, opencode_1.getOpenCodeSessionByIdFromDb)(sessionId);
-                    if (meta && meta.title && meta.title.trim()) {
-                        sessionTitle = meta.title.trim();
-                    }
-                }
-                catch (error) {
-                    // 标题缺失不影响菜单展示
-                }
-            }
-        }
-        const workdirs = collectWorkdirCandidates(senderOpenId, sessions, workdir);
-        let models = [];
-        try {
-            models = await getMenuModelsCached();
-        }
-        catch (error) {
-            console.warn(`[menu]: list_models_failed open_id=${senderOpenId}`, error);
-        }
-        const selectCard = (0, interaction_1.buildMenuSelectCard)({
-            sessionId,
-            sessionTitle,
-            sessions,
-            workdir,
-            workdirs,
-            model,
-            models,
-            entries: interaction_1.MENU_ENTRIES
-        });
+        const ctx = await buildMenuContext(senderOpenId);
+        const selectCard = renderMenuSelectCard(ctx);
         let messageId = await sendInteractiveCard(chatId, selectCard, undefined, undefined, senderOpenId);
         if (!messageId) {
-            console.warn(`[menu]: select_card_rejected_fallback open_id=${senderOpenId}`);
-            const legacyCard = (0, interaction_1.buildMenuCard)({ sessionId, workdir, model, entries: interaction_1.MENU_ENTRIES });
+            console.warn("[menu]: select_card_rejected_fallback open_id=" + senderOpenId);
+            const legacyCard = (0, interaction_1.buildMenuCard)({ sessionId: ctx.sessionId, workdir: ctx.workdir, model: ctx.model, entries: interaction_1.MENU_ENTRIES });
             messageId = await sendInteractiveCard(chatId, legacyCard, undefined, undefined, senderOpenId);
         }
         if (messageId) {
@@ -790,9 +811,69 @@ async function sendMenuCard(chatId, senderOpenId) {
         }
     }
     catch (error) {
-        console.error(`[menu]: send_menu_failed open_id=${senderOpenId}`, error);
+        console.error("[menu]: send_menu_failed open_id=" + senderOpenId, error);
         void safeReplyText(chatId, "生成菜单卡片失败，请发送 /help 查看完整指引。", undefined, undefined, senderOpenId).catch(() => undefined);
     }
+}
+/**
+ * 切换工作目录并清空当前会话（等价 /new <目录>），供菜单下拉与文本命令共用。
+ * 返回 { ok: true, workdir } 或 { ok: false, reason }。
+ */
+function applyWorkdirSwitch(openId, input, baseDirectory) {
+    const resolved = resolveWorkdirInput(input, baseDirectory);
+    if (!resolved.ok) {
+        return { ok: false, reason: resolved.reason };
+    }
+    sessionByUser.delete(openId);
+    workdirByUser.set(openId, resolved.workdir);
+    rememberWorkdir(openId, resolved.workdir);
+    syncWatchDirectories();
+    persistSessionState();
+    return { ok: true, workdir: resolved.workdir };
+}
+/**
+ * 设置当前模型（等价 /model <provider/model>），供菜单下拉与文本命令共用。
+ * 返回 { ok: true, model } 或 { ok: false, reason }。
+ */
+function applyModelSwitch(openId, value) {
+    const targetModel = String(value ?? "").trim();
+    if (!targetModel || targetModel.indexOf("/") < 0) {
+        return { ok: false, reason: "模型格式应为 provider/model（如 deepseek/deepseek-chat）。" };
+    }
+    modelByUser.set(openId, targetModel);
+    persistSessionState();
+    return { ok: true, model: targetModel };
+}
+/**
+ * 解析「编号或 session_id」并切换当前 attach 的会话：校验会话目录后写回
+ * sessionByUser / workdirByUser，并同步事件订阅与持久化。
+ * 返回 { ok: true, session, workdir } 或 { ok: false, code, reason }。
+ * code: "missing" | "not_found" | "invalid_workdir"。
+ */
+async function resolveAndAttachSession(openId, key, scopedSessions) {
+    const resumeKey = String(key ?? "").trim();
+    if (!resumeKey) {
+        return { ok: false, code: "missing", reason: "缺少会话参数。" };
+    }
+    const list = Array.isArray(scopedSessions) ? scopedSessions : [];
+    const indexMatch = /^[0-9]+$/.test(resumeKey) ? Number(resumeKey) : NaN;
+    const targetByIndex = Number.isInteger(indexMatch) && indexMatch >= 1 ? list[indexMatch - 1] : undefined;
+    const target = targetByIndex
+        ?? list.find((session) => session.id === resumeKey)
+        ?? (await (0, opencode_1.getOpenCodeSessionByIdFromDb)(resumeKey));
+    if (!target) {
+        return { ok: false, code: "not_found", reason: "未找到 session: " + resumeKey };
+    }
+    const workdirCheck = validateExistingWorkdir(target.directory ?? "");
+    if (!workdirCheck.ok) {
+        return { ok: false, code: "invalid_workdir", reason: workdirCheck.reason };
+    }
+    sessionByUser.set(openId, target.id);
+    workdirByUser.set(openId, workdirCheck.workdir);
+    rememberWorkdir(openId, workdirCheck.workdir);
+    syncWatchDirectories();
+    persistSessionState();
+    return { ok: true, session: target, workdir: workdirCheck.workdir };
 }
 /** /esc 之后短时间内到达的 idle 事件：收尾文案由「任务完成」改为「任务已中断」 */
 const abortedByUserSessions = new Map();
@@ -1548,18 +1629,12 @@ async function processUserMessage(params) {
             await safeReplyText(chatId, `上下文已重置。接下来会开启新会话（保留当前工作目录）。\n工作目录：${keepWorkdir}`, sourceMessageId, eventId, senderOpenId, signal);
             return;
         }
-        const baseDirectory = getCurrentWorkdir(senderOpenId);
-        const resolvedWorkdir = resolveWorkdirInput(newCommand.workdir, baseDirectory);
-        if (!resolvedWorkdir.ok) {
-            await safeReplyText(chatId, `处理失败：${resolvedWorkdir.reason}\n使用方式：/new <工作目录>`, sourceMessageId, eventId, senderOpenId, signal);
+        const switched = applyWorkdirSwitch(senderOpenId, newCommand.workdir, getCurrentWorkdir(senderOpenId));
+        if (!switched.ok) {
+            await safeReplyText(chatId, "处理失败：" + switched.reason + "\n使用方式：/new <工作目录>", sourceMessageId, eventId, senderOpenId, signal);
             return;
         }
-        sessionByUser.delete(senderOpenId);
-        workdirByUser.set(senderOpenId, resolvedWorkdir.workdir);
-        rememberWorkdir(senderOpenId, resolvedWorkdir.workdir);
-        persistSessionState();
-        syncWatchDirectories();
-        await safeReplyText(chatId, `上下文已重置。接下来会开启新会话。\n工作目录：${resolvedWorkdir.workdir}`, sourceMessageId, eventId, senderOpenId, signal);
+        await safeReplyText(chatId, "上下文已重置。接下来会开启新会话。\n工作目录：" + switched.workdir, sourceMessageId, eventId, senderOpenId, signal);
         return;
     }
     const modelCommand = parseModelCommand(text);
@@ -1610,19 +1685,18 @@ async function processUserMessage(params) {
                 return;
             }
         }
-        if (targetModel.indexOf("/") < 0) {
+        const appliedModel = applyModelSwitch(senderOpenId, targetModel);
+        if (!appliedModel.ok) {
             await safeReplyText(chatId, "模型格式应为 provider/model（如 deepseek/deepseek-chat）；或用编号：/model <编号>（先 /models 查看）。", sourceMessageId, eventId, senderOpenId, signal);
             return;
         }
-        modelByUser.set(senderOpenId, targetModel);
-        persistSessionState();
-        await safeReplyText(chatId, `✅ 已切换模型：${targetModel}（自下一条消息起生效）`, sourceMessageId, eventId, senderOpenId, signal);
+        await safeReplyText(chatId, "✅ 已切换模型：" + appliedModel.model + "（自下一条消息起生效）", sourceMessageId, eventId, senderOpenId, signal);
         return;
     }
     if (isSessionsCommand(text)) {
         try {
             const argText = text.trim().slice(SESSIONS_COMMAND.length).trim();
-            const listBody = await listRecentSessionsText(false);
+            const listBody = await listRecentSessionsText(false, getCurrentWorkdir(senderOpenId));
             const extra = argText
                 ? "\n\n（/sessions 仅用于查看列表；切换会话请使用 /session <编号|session_id>）"
                 : "";
@@ -1637,7 +1711,9 @@ async function processUserMessage(params) {
     const resume = parseResumeCommand(text);
     if (resume.isResume) {
         try {
-            const sessions = await (0, opencode_1.listOpenCodeSessionsFromDb)(30);
+            // 与前一步 /sessions、/m 菜单使用同一份「当前工作目录」会话列表，编号才能一一对应；
+            // 若用户直接给其它目录的 session_id，下面的 getOpenCodeSessionByIdFromDb 兜底仍可命中。
+            const sessions = await (0, opencode_1.listOpenCodeSessionsFromDb)(30, getCurrentWorkdir(senderOpenId));
             if (!resume.sessionId) {
                 const attachedId = sessionByUser.get(senderOpenId);
                 if (!attachedId) {
@@ -1657,28 +1733,19 @@ async function processUserMessage(params) {
                 await safeReplyText(chatId, `当前会话：${attachedId}\n标题：${titleText}`, sourceMessageId, eventId, senderOpenId, signal);
                 return;
             }
-            const resumeKey = resume.sessionId.trim();
-            const indexMatch = /^\d+$/.test(resumeKey) ? Number(resumeKey) : NaN;
-            const targetByIndex = Number.isInteger(indexMatch) && indexMatch >= 1 ? sessions[indexMatch - 1] : undefined;
-            const target = targetByIndex ?? sessions.find((session) => session.id === resumeKey) ?? (await (0, opencode_1.getOpenCodeSessionByIdFromDb)(resumeKey));
-            if (!target) {
-                await safeReplyText(chatId, `未找到 session: ${resume.sessionId}\n请先发送 /session 查看可用会话。`, sourceMessageId, eventId, senderOpenId, signal);
+            const attached = await resolveAndAttachSession(senderOpenId, resume.sessionId, sessions);
+            if (!attached.ok) {
+                const message = attached.code === "invalid_workdir"
+                    ? "恢复失败：" + attached.reason + "\n未执行会话切换，请先处理目录问题后再重试。"
+                    : attached.reason + "\n请先发送 /session 查看可用会话。";
+                await safeReplyText(chatId, message, sourceMessageId, eventId, senderOpenId, signal);
                 return;
             }
-            const workdirCheck = validateExistingWorkdir(target.directory ?? "");
-            if (!workdirCheck.ok) {
-                await safeReplyText(chatId, `恢复失败：${workdirCheck.reason}\n未执行会话切换，请先处理目录问题后再重试。`, sourceMessageId, eventId, senderOpenId, signal);
-                return;
-            }
-            sessionByUser.set(senderOpenId, target.id);
-            workdirByUser.set(senderOpenId, workdirCheck.workdir);
-            rememberWorkdir(senderOpenId, workdirCheck.workdir);
-            syncWatchDirectories();
-            persistSessionState();
+            const target = attached.session;
             const title = target.title?.trim() ? target.title.trim() : "(无标题)";
             let busyNotice = "";
             try {
-                const busy = await (0, opencode_1.isOpenCodeSessionBusy)(target.id, workdirCheck.workdir);
+                const busy = await (0, opencode_1.isOpenCodeSessionBusy)(target.id, attached.workdir);
                 if (busy === true) {
                     busyNotice = "\n⚠️ 该会话当前有任务正在运行，发送消息会排队，待其完成后再开始。";
                 }
@@ -1968,38 +2035,55 @@ const eventDispatcher = new Lark.EventDispatcher({}).register({
                 }
                 lastChatByOpenId.set(operatorOpenId, pickChatId);
                 if (!allowAllOpenIds && !allowedOpenIds.has(operatorOpenId)) {
-                    await safeReplyText(pickChatId, `当前用户未授权。你的 open_id：${operatorOpenId}。请联系管理员将该 open_id 加入 allowedOpenId。`, undefined, data?.header?.event_id, operatorOpenId).catch(() => undefined);
+                    await safeReplyText(pickChatId, "当前用户未授权。你的 open_id：" + operatorOpenId + "。请联系管理员将该 open_id 加入 allowedOpenId。", undefined, data?.header?.event_id, operatorOpenId).catch(() => undefined);
                     return;
                 }
                 const selected = parseCallbackOption(event?.action?.option);
                 if (!selected) {
-                    await safeReplyText(pickChatId, "未获取到你的选择，请重新打开 /m 菜单再试。", undefined, data?.header?.event_id, operatorOpenId).catch(() => undefined);
-                    return;
+                    return { toast: { type: "error", content: "未获取到你的选择，请重新打开 /m 菜单再试。" } };
                 }
-                let pickCmd = null;
+                let applied;
                 if (actionValue.pick === "session") {
-                    pickCmd = `${SESSION_COMMAND} ${selected}`;
+                    applied = await resolveAndAttachSession(operatorOpenId, selected, []);
+                    if (applied.ok) {
+                        const pickedTitle = applied.session && applied.session.title && applied.session.title.trim()
+                            ? applied.session.title.trim()
+                            : selected;
+                        applied.toast = "已切换到会话 " + pickedTitle;
+                    }
                 }
                 else if (actionValue.pick === "workdir") {
-                    pickCmd = `${NEW_COMMAND} ${selected}`;
+                    applied = applyWorkdirSwitch(operatorOpenId, selected, getCurrentWorkdir(operatorOpenId));
+                    if (applied.ok) {
+                        applied.toast = "工作目录已切换到 " + applied.workdir;
+                    }
                 }
                 else if (actionValue.pick === "model") {
-                    pickCmd = `${MODEL_COMMAND} ${selected}`;
+                    applied = applyModelSwitch(operatorOpenId, selected);
+                    if (applied.ok) {
+                        applied.toast = "模型已切换到 " + applied.model;
+                    }
                 }
                 else {
                     return;
                 }
-                console.log(`[feishu]: card_action pick open_id=${operatorOpenId} pick=${actionValue.pick} selected=${selected}`);
-                void runMenuCommand({
-                    chatId: pickChatId,
-                    sourceMessageId: event?.context?.open_message_id,
-                    senderOpenId: operatorOpenId,
-                    cmd: pickCmd,
-                    eventId: data?.header?.event_id
-                }).catch((error) => {
-                    console.error("[menu]: card_action_pick_failed", error);
-                });
-                return;
+                console.log("[feishu]: card_action pick open_id=" + operatorOpenId + " pick=" + actionValue.pick + " selected=" + selected + " ok=" + String(applied.ok));
+                if (!applied.ok) {
+                    return { toast: { type: "error", content: applied.reason || "操作失败，请重试。" } };
+                }
+                // 就在原卡片上更新：重新查询会话 / 工作目录 / 模型列表后，随回调响应返回新卡片
+                // （飞书 card.action.trigger 响应里的 card.type=raw 会原地替换触发卡片）。
+                try {
+                    const ctx = await buildMenuContext(operatorOpenId, { preferCachedModels: true });
+                    return {
+                        toast: { type: "success", content: applied.toast },
+                        card: { type: "raw", data: renderMenuSelectCard(ctx) }
+                    };
+                }
+                catch (error) {
+                    console.error("[menu]: card_action_refresh_failed", error);
+                    return { toast: { type: "success", content: applied.toast } };
+                }
             }
 
             const pending = pendingAsks.get(operatorOpenId);
@@ -2294,18 +2378,42 @@ async function handlePassiveOpenCodeEvent(event) {
         }
         st.lastActivityAt = Date.now();
         st.armTimer = setTimeout(() => {
-            if (!passiveSessionState.has(sessionId)) {
-                return;
-            }
-            const minutes = Math.max(1, Math.round((config_1.config.opencodeTimeoutMs ?? 600000) / 60000));
-            for (const oid of attachedOpenIds) {
-                const chatId = getChatOf(oid);
-                if (!chatId || isSuppressed(oid)) {
-                    continue;
+            st.armTimer = null;
+            void (async () => {
+                // 事件流里可能混入「迟到的 message.part.updated」（会话其实已 idle）：idle 处理会删除本状态，
+                // 迟到事件又把它重建并 arm 计时器，于是任务完成约 10 分钟后仍提示"无新输出"。
+                // 发提醒前先和服务端状态对账：确认 idle 就清掉状态、不发提醒；无法判定(null)时保守提醒。
+                let status = null;
+                try {
+                    const probeOid = attachedOpenIds[0];
+                    const probeDir = probeOid ? getCurrentWorkdir(probeOid) : config_1.config.opencodeWorkdir;
+                    status = await (0, opencode_1.getOpenCodeSessionStatus)(sessionId, probeDir);
                 }
-                void safeReplyText(chatId, `⏳ 该会话已约 ${String(minutes)} 分钟无新输出，仍在等待（不中断）；若确认卡死可发 /esc 中断、/stop 停止转发或 /restart 重启。`, undefined, undefined, oid).catch(() => undefined);
-            }
-            armSilence();
+                catch (error) {
+                    console.warn("[watch]: silence_status_probe_failed session=" + sessionId, error);
+                }
+                if (passiveSessionState.get(sessionId) !== st) {
+                    return;
+                }
+                // 探测期间又有新事件到达并重新 arm 了计时器：交给新计时器，避免误删活跃状态或重复提醒
+                if (st.armTimer !== null) {
+                    return;
+                }
+                if (status === "idle") {
+                    passiveSessionState.delete(sessionId);
+                    console.log("[watch]: silence_cancelled_idle session=" + sessionId);
+                    return;
+                }
+                const minutes = Math.max(1, Math.round((config_1.config.opencodeTimeoutMs ?? 600000) / 60000));
+                for (const oid of attachedOpenIds) {
+                    const chatId = getChatOf(oid);
+                    if (!chatId || isSuppressed(oid)) {
+                        continue;
+                    }
+                    void safeReplyText(chatId, "⏳ 该会话已约 " + String(minutes) + " 分钟无新输出，仍在等待（不中断）；若确认卡死可发 /esc 中断、/stop 停止转发或 /restart 重启。", undefined, undefined, oid).catch(() => undefined);
+                }
+                armSilence();
+            })();
         }, config_1.config.opencodeTimeoutMs ?? 600000);
     };
     if (event.type === "session.status" && props.status?.type === "idle") {

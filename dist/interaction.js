@@ -248,7 +248,7 @@ function parseTextPermissionAnswer(text) {
  */
 const MENU_ENTRIES = [
     { cmd: "/new", label: "🆕 新会话", hint: "清空上下文，保留当前工作目录开新会话（/reset 回默认目录）" },
-    { cmd: "/sessions", label: "📋 会话列表", hint: "查看可恢复的 session（不切换）" },
+    { cmd: "/sessions", label: "📋 会话列表", hint: "查看当前工作目录下可恢复的 session（不切换）" },
     { cmd: "/session", label: "🔀 当前会话", hint: "查看当前 attach 的会话；回复 /session <编号|id> 切换" },
     { cmd: "/models", label: "🧠 可用模型", hint: "列出全部可用模型（👈 标注当前）" },
     { cmd: "/model", label: "🎯 当前模型", hint: "查看当前模型；/model <编号|provider/model> 切换" },
@@ -432,14 +432,17 @@ function buildMenuSelectCard(ctx) {
     contextLines.push("模型：" + (ctx.model ? "`" + ctx.model + "`" : "（使用 OpenCode 默认）"));
     elements.push({ tag: "markdown", content: "**当前上下文**" + NL + contextLines.join(NL) });
     elements.push({ tag: "hr" });
-    elements.push({ tag: "markdown", content: "**会话 · 工作目录**" });
+    elements.push({ tag: "markdown", content: "**会话（仅当前工作目录）· 工作目录**" });
+    if (sessions.length === 0) {
+        elements.push({ tag: "markdown", content: "_当前工作目录下暂无历史会话；可换目录开新会话，或直接发消息开始。_" });
+    }
     const pickColumns = [];
     if (sessions.length > 0) {
         const options = sessions.map((session) => ({
             text: plainText((session.id === ctx.sessionId ? "✓ " : "") + clipText(session.title && String(session.title).trim() ? session.title : session.id, 36)),
             value: session.id
         }));
-        pickColumns.push(v2IconColumn("💬"), v2ElementColumn(v2Select("session_pick", "选择会话（切换 attach）", options, ctx.sessionId, "session")));
+        pickColumns.push(v2IconColumn("💬"), v2ElementColumn(v2Select("session_pick", "选择会话（仅当前工作目录，切换 attach）", options, ctx.sessionId, "session")));
     }
     if (workdirs.length > 0) {
         const options = workdirs.map((path) => ({
