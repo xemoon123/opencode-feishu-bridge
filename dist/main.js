@@ -47,6 +47,7 @@ const config_1 = require("./config");
 const opencode_1 = require("./opencode");
 const interaction_1 = require("./interaction");
 const table_card_1 = require("./table-card");
+const rich_text_1 = require("./rich-text");
 const opencode_exec_1 = require("./opencode-exec");
 const client = new Lark.Client({
     appId: config_1.config.appId,
@@ -425,6 +426,96 @@ function parseTextContent(content) {
     catch {
         return "";
     }
+}
+/** 富文本内单张图片的原始字节上限；OpenCode 侧还会按自身 attachment.image 配置缩放/压缩。 */
+const RICH_TEXT_IMAGE_MAX_BYTES = 10 * 1024 * 1024;
+async function downloadFeishuMessageImage(messageId, imageKey, index) {
+    const resource = await withTimeout(client.im.v1.messageResource.get({
+        path: { message_id: messageId, file_key: imageKey },
+        params: { type: "image" }
+    }), `message_resource image=${imageKey}`);
+    if (!resource) {
+        throw new Error("下载图片超时");
+    }
+    const stream = resource.getReadableStream();
+    const chunks = [];
+    let total = 0;
+    const timer = setTimeout(() => {
+        if (stream && typeof stream.destroy === "function") {
+            stream.destroy(new Error("下载图片超时"));
+        }
+    }, FEISHU_API_TIMEOUT_MS);
+    try {
+        for await (const chunk of stream) {
+            const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+            total += buffer.length;
+            if (total > RICH_TEXT_IMAGE_MAX_BYTES) {
+                if (stream && typeof stream.destroy === "function") {
+                    stream.destroy();
+                }
+                throw new Error(`图片超过 ${String(Math.floor(RICH_TEXT_IMAGE_MAX_BYTES / 1024 / 1024))}MB 上限`);
+            }
+            chunks.push(buffer);
+        }
+    }
+    finally {
+        clearTimeout(timer);
+    }
+    const buffer = Buffer.concat(chunks);
+    if (buffer.length === 0) {
+        throw new Error("图片内容为空");
+    }
+    const headers = resource.headers || {};
+    const rawContentType = headers["content-type"] || headers["Content-Type"]
+        || (typeof headers.get === "function" ? headers.get("content-type") : "") || "";
+    const mime = (0, rich_text_1.resolveImageMime)(rawContentType, buffer);
+    if (!mime) {
+        throw new Error("无法识别富文本中的图片格式");
+    }
+    return {
+        mime,
+        filename: `feishu-image-${String(index)}.${(0, rich_text_1.imageExtension)(mime)}`,
+        url: `data:${mime};base64,${buffer.toString("base64")}`
+    };
+}
+async function handleRichTextMessage(params) {
+    const { chatId, sourceMessageId, senderOpenId, text, images, eventId } = params;
+    let markdown = text;
+    let attachments = [];
+    if (Array.isArray(images) && images.length > 0) {
+        try {
+            const downloaded = [];
+            for (const image of images) {
+                const attachment = await downloadFeishuMessageImage(sourceMessageId, image.imageKey, image.index);
+                downloaded.push({ ...attachment, placeholder: image.placeholder });
+            }
+            markdown = (0, rich_text_1.applyImageFilenames)(markdown, downloaded.map((item) => ({
+                placeholder: item.placeholder,
+                filename: item.filename
+            })));
+            attachments = downloaded.map((item) => ({
+                mime: item.mime,
+                filename: item.filename,
+                url: item.url
+            }));
+        }
+        catch (error) {
+            console.error(`[rich]: image_failed open_id=${senderOpenId} message_id=${sourceMessageId}`, error);
+            const message = error instanceof Error && error.message ? error.message : "图片处理失败";
+            await safeReplyText(chatId, `富文本图片处理失败：${message}`, sourceMessageId, eventId, senderOpenId);
+            return;
+        }
+    }
+    console.log(`[rich]: converted open_id=${senderOpenId} images=${String(attachments.length)} chars=${String(markdown.length)}`);
+    await processUserMessage({
+        chatId,
+        sourceMessageId,
+        senderOpenId,
+        text: markdown,
+        eventId,
+        isRichText: true,
+        attachments
+    });
 }
 function escapeRegExp(text) {
     return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -1560,7 +1651,7 @@ async function safeUpdateTextMessage(messageId, text, eventId, openId, signal) {
 }
 // 仅在“明确文件名词 + 发送动词”同时出现时才注入 feishu_send_file 提示；
 async function processUserMessage(params) {
-    const { chatId, sourceMessageId, senderOpenId, text, eventId, signal, touch } = params;
+    const { chatId, sourceMessageId, senderOpenId, text, eventId, signal, touch, attachments, isRichText } = params;
     if (signal?.aborted) {
         return;
     }
@@ -1569,6 +1660,10 @@ async function processUserMessage(params) {
             touch();
         }
     };
+    if (isRichText) {
+        await submitUserTask({ chatId, sourceMessageId, senderOpenId, text, eventId, signal, attachments });
+        return;
+    }
     if (isMenuCommand(text)) {
         await sendMenuCard(chatId, senderOpenId);
         return;
@@ -1829,6 +1924,10 @@ async function processUserMessage(params) {
             return;
         }
     }
+    await submitUserTask({ chatId, sourceMessageId, senderOpenId, text, eventId, signal, attachments });
+}
+async function submitUserTask(params) {
+    const { chatId, sourceMessageId, senderOpenId, text, eventId, signal, attachments } = params;
     const previousSessionId = sessionByUser.get(senderOpenId);
     const currentWorkdir = getCurrentWorkdir(senderOpenId);
     rememberWorkdir(senderOpenId, currentWorkdir);
@@ -1847,6 +1946,7 @@ async function processUserMessage(params) {
             model: currentModel,
             workdir: currentWorkdir,
             message: text,
+            attachments,
             onSessionCreated: (newSessionId) => {
                 sessionByUser.set(senderOpenId, newSessionId);
                 persistSessionState();
@@ -1939,18 +2039,50 @@ const eventDispatcher = new Lark.EventDispatcher({}).register({
         persistSessionState();
         const sourceMessageId = data.message?.message_id;
         const messageType = data.message?.message_type;
-        if (messageType !== "text") {
-            await safeReplyText(chatId, "当前仅支持文本消息。", sourceMessageId, eventId, senderOpenId);
+        if (messageType !== "text" && messageType !== "post") {
+            await safeReplyText(chatId, "当前仅支持文本和富文本消息。", sourceMessageId, eventId, senderOpenId);
             return;
         }
-        const text = parseTextContent(data.message.content);
-        console.log(`[feishu]: receive open_id=${senderOpenId} event_id=${eventId ?? "unknown"} message_type=${messageType} text=${JSON.stringify(text)}`);
-        if (!text) {
-            await safeReplyText(chatId, "消息内容为空或格式不支持。", sourceMessageId, eventId, senderOpenId);
-            return;
+        let text = "";
+        let richImages = [];
+        if (messageType === "post") {
+            const parsedPost = (0, rich_text_1.parsePostContent)(data.message.content, data.message.content_v2);
+            if (!parsedPost.ok) {
+                await safeReplyText(chatId, "富文本消息解析失败：" + parsedPost.error, sourceMessageId, eventId, senderOpenId);
+                return;
+            }
+            text = parsedPost.markdown;
+            richImages = parsedPost.images;
+            console.log(`[feishu]: receive open_id=${senderOpenId} event_id=${eventId ?? "unknown"} message_type=post images=${String(richImages.length)} text=${JSON.stringify(text.slice(0, 500))}`);
+            if (!text.trim() && richImages.length === 0) {
+                await safeReplyText(chatId, "消息内容为空或格式不支持。", sourceMessageId, eventId, senderOpenId);
+                return;
+            }
+        }
+        else {
+            text = parseTextContent(data.message.content);
+            console.log(`[feishu]: receive open_id=${senderOpenId} event_id=${eventId ?? "unknown"} message_type=${messageType} text=${JSON.stringify(text)}`);
+            if (!text) {
+                await safeReplyText(chatId, "消息内容为空或格式不支持。", sourceMessageId, eventId, senderOpenId);
+                return;
+            }
         }
         if (!allowAllOpenIds && !allowedOpenIds.has(senderOpenId)) {
             await safeReplyText(chatId, `当前用户未授权。你的 open_id：${senderOpenId}。请联系管理员将该 open_id 加入 allowedOpenId。`, sourceMessageId, eventId, senderOpenId);
+            return;
+        }
+        if (messageType === "post") {
+            // 富文本消息先转成 Markdown，并把其中的图片下载为附件；不当作本地命令/菜单编号解析。
+            void handleRichTextMessage({
+                chatId,
+                sourceMessageId,
+                senderOpenId,
+                text,
+                images: richImages,
+                eventId
+            }).catch((error) => {
+                console.error(`[rich]: handle_failed open_id=${senderOpenId}`, error);
+            });
             return;
         }
         // 本地控制命令（/stop /restart /status）统一由 handleControlCommand 处理

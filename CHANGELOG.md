@@ -1,5 +1,14 @@
 # Changelog
 
+## v1.1.3（2026-12-20）
+
+支持飞书富文本消息输入并转换为 Markdown，图片作为附件嵌入：
+
+- 接收 `message_type=post`：解析 `zh_cn`/`en_us`（兼容 `post` 包装层与 `content_v2` 兜底），把标题、文本样式、链接、@、表情、分割线、代码块、图片转换为 Markdown；纯文本消息路径保持不变
+- 富文本中的 `img` 通过飞书消息资源接口下载，转 base64 data URL，作为 OpenCode message 的 `file` part 随文本一起提交；正文中的图片占位替换为真实文件名
+- 新增 `dist/rich-text.js` 纯函数模块与 `scripts/test-rich-text.js`（40 项）；图片单张上限 10MB，支持 content-type 识别与文件头 MIME 嗅探
+- 非 text/post 消息提示改为「当前仅支持文本和富文本消息」；README 与 Skill 同步说明
+
 ## v1.1.2（未发布）
 
 菜单按工作目录过滤 + 卡片原地刷新；长静默提醒误报修复：

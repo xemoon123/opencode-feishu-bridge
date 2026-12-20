@@ -25,6 +25,7 @@ const node_child_process_1 = require("node:child_process");
 const opencode_exec_1 = require("./opencode-exec");
 const config_1 = require("./config");
 const session_query_1 = require("./session-query");
+const rich_text_1 = require("./rich-text");
 const undici_1 = require("undici");
 // 关闭 undici 默认的 headers/body 超时（默认各 300s）：
 // 长任务下 opencode serve 可能到任务收尾才回响应头，默认超时会误杀健康会话（HeadersTimeoutError→fetch failed）。
@@ -650,7 +651,12 @@ async function submitSessionMessage(params) {
             // 会话可能已不存在；提交时会得到明确错误
         }
     }
-    const messageBody = { parts: [{ type: "text", text: params.message }] };
+    // 纯文本：parts 仍是单个 text part（与旧行为完全一致）；富文本：可附带图片作为 file part。
+    const parts = (0, rich_text_1.buildOpenCodeMessageParts)(params.message, params.attachments);
+    if (parts.length === 0) {
+        throw new Error("消息内容为空");
+    }
+    const messageBody = { parts };
     const promptModel = parseModelParam(params.model);
     if (promptModel) {
         messageBody.model = promptModel;
