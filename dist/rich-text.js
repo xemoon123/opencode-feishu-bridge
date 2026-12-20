@@ -1,6 +1,7 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.parsePostContent = parsePostContent;
+exports.parseImageMessageContent = parseImageMessageContent;
 exports.applyImageFilenames = applyImageFilenames;
 exports.buildOpenCodeMessageParts = buildOpenCodeMessageParts;
 exports.resolveImageMime = resolveImageMime;
@@ -206,6 +207,34 @@ function parsePostContent(rawContent, fallbackContentV2) {
         title,
         markdown: blocks.join("\n\n"),
         images: ctx.images
+    };
+}
+/** 解析单独的飞书图片消息（message_type=image）的 content，返回图片占位 Markdown 与图片列表。 */
+function parseImageMessageContent(rawContent) {
+    let payload = null;
+    if (typeof rawContent === "string") {
+        if (rawContent.trim()) {
+            try {
+                payload = JSON.parse(rawContent);
+            }
+            catch {
+                payload = null;
+            }
+        }
+    }
+    else if (rawContent && typeof rawContent === "object") {
+        payload = rawContent;
+    }
+    const imageKey = payload && typeof payload === "object" && typeof payload.image_key === "string"
+        ? payload.image_key.trim()
+        : "";
+    if (!imageKey) {
+        return { ok: false, error: "图片消息缺少 image_key" };
+    }
+    return {
+        ok: true,
+        markdown: "![图片](feishu-image-1)",
+        images: [{ index: 1, imageKey, placeholder: "feishu-image-1" }]
     };
 }
 /** 把 Markdown 里的图片占位 ![图片](feishu-image-N) 替换为真实附件文件名。 */

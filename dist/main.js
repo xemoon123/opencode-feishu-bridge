@@ -2039,8 +2039,8 @@ const eventDispatcher = new Lark.EventDispatcher({}).register({
         persistSessionState();
         const sourceMessageId = data.message?.message_id;
         const messageType = data.message?.message_type;
-        if (messageType !== "text" && messageType !== "post") {
-            await safeReplyText(chatId, "当前仅支持文本和富文本消息。", sourceMessageId, eventId, senderOpenId);
+        if (messageType !== "text" && messageType !== "post" && messageType !== "image") {
+            await safeReplyText(chatId, "当前仅支持文本、富文本和图片消息。", sourceMessageId, eventId, senderOpenId);
             return;
         }
         let text = "";
@@ -2059,6 +2059,16 @@ const eventDispatcher = new Lark.EventDispatcher({}).register({
                 return;
             }
         }
+        else if (messageType === "image") {
+            const parsedImage = (0, rich_text_1.parseImageMessageContent)(data.message.content);
+            if (!parsedImage.ok) {
+                await safeReplyText(chatId, "图片消息解析失败：" + parsedImage.error, sourceMessageId, eventId, senderOpenId);
+                return;
+            }
+            text = parsedImage.markdown;
+            richImages = parsedImage.images;
+            console.log(`[feishu]: receive open_id=${senderOpenId} event_id=${eventId ?? "unknown"} message_type=image images=1 text=${JSON.stringify(text)}`);
+        }
         else {
             text = parseTextContent(data.message.content);
             console.log(`[feishu]: receive open_id=${senderOpenId} event_id=${eventId ?? "unknown"} message_type=${messageType} text=${JSON.stringify(text)}`);
@@ -2071,8 +2081,8 @@ const eventDispatcher = new Lark.EventDispatcher({}).register({
             await safeReplyText(chatId, `当前用户未授权。你的 open_id：${senderOpenId}。请联系管理员将该 open_id 加入 allowedOpenId。`, sourceMessageId, eventId, senderOpenId);
             return;
         }
-        if (messageType === "post") {
-            // 富文本消息先转成 Markdown，并把其中的图片下载为附件；不当作本地命令/菜单编号解析。
+        if (messageType === "post" || messageType === "image") {
+            // 富文本/图片消息先转成 Markdown，并把图片下载为附件；不当作本地命令/菜单编号解析。
             void handleRichTextMessage({
                 chatId,
                 sourceMessageId,

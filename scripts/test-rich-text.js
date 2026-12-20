@@ -82,6 +82,13 @@ ok("结构化 content 缺失时使用 content_v2 兜底", v2.ok && v2.markdown =
 const mdImages = parse({ zh_cn: { content: [[{ tag: "md", text: "前 ![alt](img_xyz) 后" }]] } });
 ok("md 标签中的图片语法转为附件占位", mdImages.markdown === "前 ![图片](feishu-image-1) 后" && mdImages.images[0].imageKey === "img_xyz", mdImages.markdown);
 ok("无法解析时返回 ok=false", rt.parsePostContent("not-json").ok === false);
+// ── 单独图片消息 ─────────────────────────────────────────────────────────────
+const imgMsg = rt.parseImageMessageContent(JSON.stringify({ image_key: "img_single" }));
+ok("单独图片消息解析成功", imgMsg.ok === true);
+ok("单独图片消息生成图片占位 Markdown", imgMsg.markdown === "![图片](feishu-image-1)", imgMsg.markdown);
+ok("单独图片消息收集 image_key", imgMsg.images.length === 1 && imgMsg.images[0].imageKey === "img_single" && imgMsg.images[0].placeholder === "feishu-image-1");
+ok("单独图片消息兼容对象入参", rt.parseImageMessageContent({ image_key: "img_obj" }).ok === true);
+ok("图片消息缺少 image_key 返回失败", rt.parseImageMessageContent("{}").ok === false && rt.parseImageMessageContent("bad").ok === false);
 // ── OpenCode message parts ──────────────────────────────────────────────────
 const pureParts = rt.buildOpenCodeMessageParts("hello", undefined);
 ok("纯文本 parts 与旧行为一致", JSON.stringify(pureParts) === JSON.stringify([{ type: "text", text: "hello" }]), JSON.stringify(pureParts));

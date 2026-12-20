@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.1.4（2026-12-20）
+
+- 支持单独发送的图片消息（`message_type=image`）：解析 `image_key`，通过飞书消息资源接口下载并作为 OpenCode `file` part 提交，Markdown 正文为 `![图片](feishu-image-1.png)`
+- 非 text/post/image 消息提示改为「当前仅支持文本、富文本和图片消息」
+- `test-rich-text.js` 补充单独图片消息用例（共 45 项）
+
 ## v1.1.3（2026-12-20）
 
 支持飞书富文本消息输入并转换为 Markdown，图片作为附件嵌入：

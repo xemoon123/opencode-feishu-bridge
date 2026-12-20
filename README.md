@@ -9,7 +9,7 @@
 ## 功能特性
 
 - 飞书长连接（WS）收发消息，私聊/群聊按 `allowedOpenId` 白名单控制
-- **富文本输入**：飞书客户端发送的富文本 `post` 自动转换为 Markdown（标题、样式、链接、@、代码块、图片），图片作为附件一并交给 OpenCode；纯文本消息行为不变
+- **富文本 / 图片输入**：飞书客户端发送的富文本 `post` 自动转换为 Markdown（标题、样式、链接、@、代码块、图片），单独图片消息（`image`）同样转为图片附件；纯文本消息行为不变
 - **任务内交互**：OpenCode 的 `question` / `permission` 渲染为交互卡片，可点按钮或直接回复文本
 - **`/m` 菜单卡片**：会话、工作目录、模型三个下拉选择，选中即执行并在原卡片上刷新列表，另有按钮与编号兜底；会话列表按当前工作目录过滤
 - **`/esc` 中断**：停止服务端正在执行的生成与工具调用（等价在终端 attach 里按 Esc）
@@ -125,7 +125,7 @@ schtasks /Create /TN opencode-feishu-bridge /SC ONLOGON /RL LIMITED /F ^
 - `permission`：橙色卡片，允许一次 / 始终允许 / 拒绝
 - 等待默认 10 分钟，超时自动跳过并通知；`/esc` 会中断任务并撤销挂起提问
 
-### 富文本消息输入
+### 富文本 / 图片消息输入
 
 用户在飞书客户端通过「展开」富文本编辑器或格式工具栏发送的富文本消息（`message_type=post`）会被桥转换为 Markdown：
 
@@ -133,6 +133,7 @@ schtasks /Create /TN opencode-feishu-bridge /SC ONLOGON /RL LIMITED /F ^
 - 文本样式转为粗体/斜体/下划线/删除线；链接、@、表情、分割线按 Markdown 或可读形式保留
 - 代码块转为围栏代码块，语言名小写
 - 图片转为 `![图片](feishu-image-N.png)`，同时通过飞书消息资源接口下载为 OpenCode 图片附件随消息提交（单张上限 10MB）
+- 单独发送的图片消息（`message_type=image`）解析 `image_key` 后按同样方式下载并提交
 - 纯文本 `text` 消息仍走原路径，不经过富文本转换
 
 ### 消息渲染（Markdown / 表格）
